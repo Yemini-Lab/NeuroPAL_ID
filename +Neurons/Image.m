@@ -8,6 +8,8 @@ classdef Image < handle
         meta_data % key, value pairs for intermediate analysis
         scale = ones(1,3); % (x,y,z) scale
         atlas_version = []; % the atlas version used to ID the neurons
+        annotation_store = struct(); % authoritative human annotations and their history
+        annotation_read_only_reason = ''; % recovery conflicts must be reconciled before editing
     end
 
     % Public methods.
@@ -42,6 +44,9 @@ classdef Image < handle
             if isfield(superpixels, 'atlas_version')
                 obj.atlas_version = superpixels.atlas_version;
             end
+            if isfield(superpixels, 'annotation_store')
+                obj.annotation_store = superpixels.annotation_store;
+            end
             
             % Are there neurons?
             if isempty(superpixels)
@@ -61,17 +66,18 @@ classdef Image < handle
         function add_neuron(obj, volume, position, nsz, scale)
             %ADD_NEURON Add a neuron to the list of neurons.
             %   by running one iteration of Matching Pursuit.
-            %   volume: the full z-scored image.
+            %   volume: the z-scored image or a sampled color readout.
             %   position: the location in the neighbourhood of which the
             %   neuron should be added.
             %   nsz: the window size around the patch for the  new neuron.
             %   trunc: the truncation value of the Gaussian function used
             %   for fitting.
 
-            try
+            if isa(volume, 'Methods.ColorReadout')
+                volume = volume.prepare();
+                color = volume.sample(round(position));
+            else
                 color = squeeze(volume(round(position(1)),round(position(2)),round(position(3)),:))';
-            catch
-                'test'
             end
             
             obj.scale = scale;
@@ -239,7 +245,12 @@ classdef Image < handle
             
         function num = num_user_id_neurons(obj)
             %NUM_USER_ID_NEURONS the number of user ID'd neurons in the image
-            num = sum(arrayfun(@(x) ~isempty(x.annotation), obj.neurons));
+            num = sum(arrayfun(@(x) x.has_confirmed_annotation(), obj.neurons));
+        end
+
+        function num = num_reviewed_neurons(obj)
+            %NUM_REVIEWED_NEURONS Reviewed groups and hypotheses remain distinct from resolved IDs.
+            num = sum(arrayfun(@(x) x.has_reviewed_annotation(), obj.neurons));
         end
         
         function num = num_user_unid_neurons(obj)
@@ -343,7 +354,12 @@ classdef Image < handle
             end
             
             % Determine the new data.
-            data = data(:,:,:,new_RGBW);
+            if isa(data, 'Methods.ColorReadout')
+                data = Methods.ColorReadout(data.Data, new_RGBW);
+                data = data.prepare();
+            else
+                data = data(:,:,:,new_RGBW);
+            end
             
             % Set the neuron patch size.
             patch_hsize = [3,3,0];
@@ -380,7 +396,7 @@ classdef Image < handle
 
         function neurons = user_id_neurons(obj)
             %USER_ID_NEURONS get a list of the user ID neurons
-            id_neurons = arrayfun(@(x) ~isempty(x.annotation), obj.neurons);
+            id_neurons = arrayfun(@(x) x.has_confirmed_annotation(), obj.neurons);
             neurons = obj.neurons(id_neurons);
         end
 
@@ -400,7 +416,7 @@ classdef Image < handle
             
             % Find the neuron.
             for i = 1:length(obj.neurons)
-                if ~obj.neurons(i).is_emphasized && ...
+                if obj.neurons(i).has_confirmed_annotation() && ...
                         strcmp(name, obj.neurons(i).annotation)
                     neuron = obj.neurons(i);
                     return;
@@ -442,6 +458,11 @@ classdef Image < handle
                 return;
             end
             annotations = vertcat({obj.neurons.annotation})';
+        end
+
+        function labels = get_annotation_labels(obj)
+            %GET_ANNOTATION_LABELS Render human assertions without changing legacy fields.
+            labels = arrayfun(@(n) n.annotation_label(), obj.neurons, 'UniformOutput', false)';
         end
 
         function is_annotations_on = get_is_annotations_on(obj)
@@ -601,7 +622,7 @@ classdef Image < handle
             %NEAREST_UNANNOTATED find the nearest unannoted neuron
 
             % Find the unannotated neurons.
-            unIDd_i = find(arrayfun(@(x) isempty(x.annotation), obj.neurons));
+            unIDd_i = find(arrayfun(@(x) ~x.has_reviewed_annotation(), obj.neurons));
             unIDd_i = setdiff(unIDd_i, neuron_i);
             positions = round(vertcat(obj.neurons(unIDd_i).position));
 
@@ -631,7 +652,7 @@ classdef Image < handle
             
             % Find the unannotated neurons.
             position = round(obj.neurons(neuron_i).position);
-            unIDd_i = find(arrayfun(@(x) isempty(x.annotation), obj.neurons));
+            unIDd_i = find(arrayfun(@(x) ~x.has_reviewed_annotation(), obj.neurons));
             positions = round(vertcat(obj.neurons(unIDd_i).position));
             
             % No neurons found.
@@ -901,6 +922,9 @@ classdef Image < handle
             sp.annotation = obj.get_annotations();
             sp.is_annotation_on = obj.get_is_annotations_on();
             sp.annotation_confidence = obj.get_annotation_confidences();
+            sp.annotation_id = {obj.neurons.annotation_id}';
+            sp.annotation_record = {obj.neurons.annotation_record}';
+            sp.annotation_store = obj.annotation_store;
             % Neuron auto ID.
             sp.atlas_version = obj.atlas_version;
             sp.probabilistic_ids = obj.get_probabilistic_ids();

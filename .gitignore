@@ -104,6 +104,7 @@ win_visualize/for_testing/NeuroPAL_ID.exe
 win_visualize/PackagingLog.html
 *.tif
 venv/
+/venv
 External_Dependencies/matnwb/*
 External_Dependencies/3dct/*
 .idea/vcs.xml
@@ -206,3 +207,78 @@ test.mlapp
 rotation_debug.mat
 /External_Dependencies
 /wip_merge
+
+# Local App Designer recovery copies
+/visualize_light.mlapp.bak_before_*
+
+# Local development notes and generated evidence
+# Keep application code, build tools and user documentation in Git.
+/dev-local/
+/artifacts/
+/reports/
+/logs/
+/test-results/
+/coverage/
+/.ui_artifacts/
+/docs/local/
+/scripts/local/
+
+# Local planning, handoff and validation notes
+/AUTO_ID_INTEGRATION.md
+/CELL_TRACKING_BACKENDS_BACKLOG.md
+/DETECTOR_AUTOID_BACKLOG.md
+/LARGE_FILE_IO.md
+/MEMORY_HANDOFF.md
+/PERFORMANCE.md
+/UI_DEVELOPMENT.md
+/docs/manual-id-entry-contract.md
+/docs/manual-id-implementation.md
+/docs/feedback-validation-*.md
+
+# Local audit runners and recording-specific trials
+/scripts/launch_visualize_light_debug.sh
+/scripts/run_dev_cycle
+/scripts/run_ui_audit
+/scripts/run_ui_audit.m
+/scripts/run_large_file_audit
+/scripts/run_large_file_audit.m
+/scripts/compare_ui_snapshots.py
+/+Program/+Dev/UIHarness.m
+/+Program/+Dev/LargeFileHarness.m
+
+# Local agent validation and evaluation tools
+/scripts/test_*.m
+/scripts/test_*.py
+/scripts/fixtures/
+/scripts/cellpose_*_smoketest.m
+/scripts/evaluate_autoid_predictions.py
+/scripts/evaluate_nearest_autoid.m
+/scripts/export_nwb_neuron_truth.py
+/distribution/macos/test_*.py
+/distribution/models/test_*.py
+/distribution/models/development/*
+!/distribution/models/development/README.md
+!/distribution/models/development/*.zip
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/model-release.yml
+!/.gitattributes
+/distribution/macos/VALIDATION.md
+/distribution/macos/MISSING_MODELS.md
+
+# Generated release kits and installation state
+/NeuroPAL-Methods-macOS-*/
+/NeuroPAL-Methods-macOS-*.zip.sha256
+/distribution/macos/NeuroPAL-Methods-macOS-*/
+/distribution/macos/*.zip.sha256
+/distribution/macos/installed_launcher.m
+/distribution/macos/installation.json
+/distribution/macos/catalog.json
+/distribution/macos/PACKAGE_VERSION
+/distribution/macos/SHA256SUMS
+/distribution/macos/ACCEPTANCE.md
+
+# Separate cluster prototype, outside the desktop application
+/cluster/

@@ -1,0 +1,62 @@
+{
+  "mp": {
+    "status": "included",
+    "assets": "MATLAB matching pursuit; no trained checkpoint"
+  },
+  "nn": {
+    "status": "included",
+    "assets": "Data/Models/NN_model.mat",
+    "requires": "MATLAB Deep Learning Toolbox and compatible Deep Learning Toolbox Converter for TensorFlow Models",
+    "required_class": "nnet.keras.layer.BinaryCrossEntropyRegressionLayer",
+    "converter_included": false
+  },
+  "yolo": {
+    "status": "included",
+    "assets": "External_Dependencies/yolo_inf2/best.pt",
+    "runtime": "moe"
+  },
+  "detection_moe": {
+    "status": "included",
+    "version": "fold00-v1",
+    "runtime": "moe"
+  },
+  "anshita_gat": {
+    "status": "included",
+    "version": "20260601-v1",
+    "runtime": "gat"
+  },
+  "legacy_atlas": {
+    "status": "included",
+    "assets": "Data/Models/atlas_*.mat"
+  },
+  "zephir": {
+    "status": "included",
+    "version": "1.0.4",
+    "runtime": "tracking",
+    "note": "Fits the user's recording; no example tracking results shipped"
+  },
+  "spotiflow_supervised": {
+    "status": "missing_weights",
+    "bundle_template": "method_bundles/spotiflow_supervised/method_bundle.example.json"
+  },
+  "cellpose": {
+    "status": "missing_weights",
+    "note": "Requires a separately supplied compatible trained Cellpose checkpoint"
+  },
+  "crf_cellid_2": {
+    "status": "missing_weights",
+    "bundle_template": "method_bundles/crf_cellid_2/method_bundle.example.json"
+  },
+  "wormnd_atlas": {
+    "status": "deferred",
+    "note": "Not an enabled portable app method"
+  },
+  "ultrack": {
+    "status": "deferred",
+    "note": "Backend contract only; tracking worker and segmentation adapter are not implemented"
+  },
+  "hoct": {
+    "status": "deferred",
+    "note": "Backend contract only; worker, segmentation adapter and weights are not implemented"
+  }
+}

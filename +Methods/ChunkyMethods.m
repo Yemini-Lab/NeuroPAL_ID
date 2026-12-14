@@ -12,9 +12,13 @@ classdef ChunkyMethods
 
             if isa(vol, 'matlab.io.MatFile')
                 og_dims = size(vol, 'data');
+            elseif isnumeric(vol) && isvector(vol) && numel(vol) >= 2
+                og_dims = double(vol(:).');
             else
                 og_dims = size(vol);
             end
+
+            og_dims(end+1:4) = 1;
 
             switch action
                 case 'crop'
@@ -38,31 +42,18 @@ classdef ChunkyMethods
                     new_dims(1:2) = target_xy;
                     new_dims(3) = numel(target_slices);
 
-                case {'hori', 'vert', 'cc', 'acc', 'rotate'}
-                    temp_arr = zeros(og_dims);
-
-                    switch action
-                        case 'hori'
-                            temp_arr = temp_arr(:,end:-1:1,end:-1:1,:,:);
-
-                        case 'vert'
-                            temp_arr = temp_arr(end:-1:1,:,end:-1:1,:,:);
-
-                        case 'cc'
-                            temp_arr = permute(temp_arr, [2,1,3,4]);
-                            temp_arr = temp_arr(:,end:-1:1,:,:,:);
-
-                        case 'acc'
-                            temp_arr = permute(temp_arr, [2,1,3,4]);
-                            temp_arr = temp_arr(end:-1:1,:,:,:,:);
-
-                        case 'rotate'
-                            temp_arr = imrotate(temp_arr, app.proc_rot_spinner.Value);
-                            
-                    end
-
+                case {'hori', 'vert', 'mirrorz'}
                     new_dims = og_dims;
-                    new_dims(1:2) = [size(temp_arr, 1) size(temp_arr, 2)];
+
+                case {'cc', 'acc'}
+                    new_dims = og_dims;
+                    new_dims(1:2) = og_dims([2 1]);
+
+                case 'rotate'
+                    new_dims = og_dims;
+                    rotated_probe = imrotate(false(og_dims(1), og_dims(2)), ...
+                        app.proc_rot_spinner.Value);
+                    new_dims(1:2) = [size(rotated_probe, 1), size(rotated_probe, 2)];
 
                 otherwise
                     new_dims = og_dims;
@@ -71,40 +62,38 @@ classdef ChunkyMethods
 
         function output_slice = apply_slice(app, action, slice)
             % Apply operation to a slice.
-            state = Program.Handlers.channels.processing_state(app);
-            RGBW = [state.r.source_idx, state.g.source_idx, state.b.source_idx, state.white.source_idx];
-
-            if size(slice, 4) < max(RGBW)
-                RGBW = 1:size(slice, 4);
-            end
+            output_slice = slice;
             
             switch action
                 case 'zscore'
-                    output_slice = Methods.Preprocess.normalize_frame(slice); 
+                    percentiles = Methods.ChunkyMethods.proc_normalize_percentiles(app);
+                    output_slice = Methods.Preprocess.normalize_frame(slice, percentiles(1), percentiles(2));
 
                 case 'histmatch'
-                    slice(:, :, :, RGBW(1:3)) = Methods.run_histmatch(slice, RGBW);
-                    output_slice = slice;
+                    output_slice = Methods.Preprocess.histmatch_frame(slice);
 
                 case 'crop'
                     output_slice = Program.crop_rotate_gui.apply_mask(app, slice);
 
                 case 'hori'
-                    output_slice = slice(:,end:-1:1,end:-1:1,:,:);
+                    output_slice = slice(:,end:-1:1,:,:);
 
                 case 'vert'
-                    output_slice = slice(end:-1:1,:,end:-1:1,:,:);
+                    output_slice = slice(end:-1:1,:,:,:);
+
+                case 'mirrorz'
+                    output_slice = slice;
 
                 case 'rotate'
                     output_slice = imrotate(slice, app.proc_rot_spinner.Value);
 
                 case 'cc'
                     temp_slice = permute(slice, [2,1,3,4]);
-                    output_slice = temp_slice(:,end:-1:1,:,:,:);
+                    output_slice = temp_slice(:,end:-1:1,:,:);
 
                 case 'acc'
                     temp_slice = permute(slice, [2,1,3,4]);
-                    output_slice = temp_slice(end:-1:1,:,:,:,:);
+                    output_slice = temp_slice(end:-1:1,:,:,:);
 
                 case 'ds'
                     [target_xy, target_slices] = Methods.ChunkyMethods.proc_downsample_targets(app, ...
@@ -116,7 +105,7 @@ classdef ChunkyMethods
                     output_slice = Methods.ChunkyMethods.apply_channel_windows(app, slice);
 
                 case 'debleed'
-                    % TBD
+                    output_slice = Methods.ChunkyMethods.debleed(app, slice);
             end            
         end
 
@@ -124,8 +113,16 @@ classdef ChunkyMethods
             % Apply operation to a volume.
 
             switch action
+                case 'zscore'
+                    % Use the same black and white points throughout the Z stack.
+                    percentiles = Methods.ChunkyMethods.proc_normalize_percentiles(app);
+                    processed_vol = Methods.Preprocess.normalize_frame(vol, percentiles(1), percentiles(2));
+
                 case 'debleed'
                     processed_vol = Methods.ChunkyMethods.debleed(app, vol);
+
+                case 'mirrorz'
+                    processed_vol = vol(:, :, end:-1:1, :);
 
                 otherwise
                     [new_dims, old_dims] = Methods.ChunkyMethods.calc_pp_size(app, action, vol);
@@ -167,9 +164,20 @@ classdef ChunkyMethods
         end
 
         function apply_colormap(app, actions)
-            % Apply set of operations to a colormap.
+            % Share the preview path so image edits also transform neuron positions.
+            if nargin < 2 || isempty(actions), return; end
+            if Program.Helpers.apply_processing_preview_action(app, actions)
+                Program.Routines.Processing.save();
+            end
+        end
+
+        function applied = apply_video(app, actions, progress)
+            applied = false;
+            % Apply set of operations to a video.
+            %#ok<INUSD>
 
             if nargin < 2 || isempty(actions)
+                applied = true;
                 return
             end
 
@@ -179,91 +187,196 @@ classdef ChunkyMethods
                 return
             end
 
-            % Calculate new colormap dimensions
-            Program.Handlers.dialogue.step('Calculating new dimensions...');
-            context = Program.Helpers.processing_colormap_context(app);
-            if isempty(context.volume)
+            unsupported = intersect(actions, {'ds'}, 'stable');
+            if ~isempty(unsupported)
+                uialert(app.CELL_ID, ...
+                    sprintf('The %s action is not yet chunk-safe for video save/apply. Crop, rotate, flip, channel-window, and spectral cleanup actions are streamed by z-slice.', ...
+                    strjoin(unsupported, ', ')), ...
+                    'Chunked Video Processing Limitation', 'Icon', 'warning');
                 return
             end
-
-            new_dims = size(context.volume);
-            for a=1:length(actions)
-                new_dims = Methods.ChunkyMethods.calc_pp_size(app, actions{a}, zeros(new_dims));
-            end
-
-            current_vol = context.volume;
-            for a=1:length(actions)
-                Program.Handlers.dialogue.add_task(sprintf("Applying %s", actions{a}));
-                Program.Handlers.dialogue.set_value(a/length(actions));
-                processed_vol = Methods.ChunkyMethods.apply_vol(app, actions{a}, current_vol);
-                current_vol = processed_vol;
-            end
-
-            app.image_data = current_vol;
-            app.image_data_zscored = Methods.Preprocess.zscore_frame(app.image_data);
-            setappdata(app.CELL_ID, 'proc_runtime_dirty', true);
-            Program.Helpers.write_processing_colormap_to_file(app);
-        end
-
-        function apply_video(app, actions, progress)
-            % Apply set of operations to a video.
 
             start_time = datetime("now");
 
             % ...Set up necessary paths.
-            ppath = fileparts(app.video_path); % Get current file's parent path.
-            temp_path = sprintf('%s/cache_video.h5', ppath); % Create cache file to which we'll be writing.
-            processed_path = sprintf('%s/processed_video.h5', ppath); % Create new video file to avoid overwriting original.
-
-            % If a cache file already exists, delete it.
-            if exist(temp_path, 'file')==2
-                delete(temp_path);
+            source_path = Methods.ChunkyMethods.video_source_path(app);
+            ppath = fileparts(source_path); % Get current file's parent path.
+            temp_path = [tempname(ppath) '.h5'];
+            temp_cleanup = onCleanup(@() Methods.ChunkyMethods.remove_video_cache(temp_path));
+            [~, source_name] = fileparts(source_path);
+            processed_path = fullfile(ppath, [source_name '_processed.h5']);
+            index = 1;
+            while isfile(processed_path)
+                processed_path = fullfile(ppath, sprintf('%s_processed_%03d.h5', source_name, index));
+                index = index + 1;
             end
 
             % Calculate new video dimensions
             Program.Handlers.dialogue.step('Calculating new dimensions...');
             nt = app.video_info.nt;
-            p_frame = app.retrieve_frame(1);
-            new_dims = size(p_frame);
+            source_class = Program.Helpers.video_source_class(app);
+            try
+                source_class = class(Methods.ChunkyMethods.read_video_slice(app, 1, 1));
+            catch
+            end
+            new_dims = [ ...
+                app.video_info.ny, ...
+                app.video_info.nx, ...
+                app.video_info.nz, ...
+                app.video_info.nc];
             for a=1:length(actions)
                 action = actions{a};
-                new_dims = Methods.ChunkyMethods.calc_pp_size(app, action, zeros(new_dims));
+                new_dims = Methods.ChunkyMethods.calc_pp_size(app, action, new_dims);
+            end
+            if numel(new_dims) < 4
+                new_dims(end+1:4) = 1;
             end
 
             % Create the cache file we'll be writing to chunk-by-chunk.
             Program.Handlers.dialogue.step('Creating cache file...');
-            h5create(temp_path, '/data', [new_dims(1:end) nt], "Chunksize", [new_dims(1:end) 1], "Datatype", class(p_frame));
+            h5create(temp_path, '/data', [new_dims(1:4) nt], ...
+                "Chunksize", [new_dims(1) new_dims(2) 1 1 1], ...
+                "Datatype", source_class);
+            h5writeatt(temp_path, '/data', 'axes', 'TCZXY');
+            h5create(temp_path, '/times', nt, "Datatype", "double");
+            times = 1:nt;
+            if endsWith(lower(source_path), '.h5')
+                datasets = h5info(source_path);
+                if any(strcmp({datasets.Datasets.Name}, 'times'))
+                    times = h5read(source_path, '/times');
+                    if numel(times) ~= nt
+                        error('NeuroPAL:VideoTimes', 'The video timestamps do not match its frame count.');
+                    end
+                    time_info = h5info(source_path, '/times');
+                    for attribute = time_info.Attributes'
+                        h5writeatt(temp_path, '/times', attribute.Name, attribute.Value);
+                    end
+                end
+            end
+            h5write(temp_path, '/times', double(times(:)));
 
+            old_nz = app.video_info.nz;
+            reverse_z = Methods.ChunkyMethods.video_actions_reverse_z(actions);
             for t=1:nt
                 frame_progress = t/nt;
                 Program.Handlers.dialogue.set_value(frame_progress);
                 time_string = Program.GUIHandling.get_time_string(start_time, t, nt);
                 Program.Handlers.dialogue.add_task(sprintf("Frame %.f/%.f %s", t, nt, time_string));
 
-                processed_frame = app.retrieve_frame(t);
+                for z=1:old_nz
+                    Program.Handlers.dialogue.step(sprintf("Frame %.f/%.f slice %.f/%.f %s", ...
+                        t, nt, z, old_nz, time_string));
+                    slice = Methods.ChunkyMethods.read_video_slice(app, t, z);
 
-                for a=1:length(actions)
-                    Program.Handlers.dialogue.set_value(min(frame_progress + (frame_progress/t)*(a/length(actions)), 1));
-                    processed_frame = Methods.ChunkyMethods.apply_vol(app, actions{a}, processed_frame);
+                    for a=1:length(actions)
+                        Program.Handlers.dialogue.set_value(min(frame_progress + ...
+                            ((z - 1) / max(old_nz, 1)) / max(nt, 1), 1));
+                        slice = Methods.ChunkyMethods.apply_slice(app, actions{a}, slice);
+                    end
+
+                    slice = Methods.ChunkyMethods.ensure_4d(slice);
+                    if size(slice, 3) ~= 1
+                        error('Methods:ChunkyMethods:NonSliceVideoAction', ...
+                            'Video action pipeline produced %d z-slices from one input slice.', size(slice, 3));
+                    end
+
+                    out_z = z;
+                    if reverse_z
+                        out_z = old_nz - z + 1;
+                    end
+
+                    write_size = [ ...
+                        size(slice, 1), ...
+                        size(slice, 2), ...
+                        1, ...
+                        size(slice, 4), ...
+                        1];
+                    slice = reshape(slice, write_size);
+
+                    % Write one processed z-slice instead of holding a full timepoint.
+                    h5write(temp_path, '/data', slice, [1 1 out_z 1 t], write_size);
                 end
-
-                % Ensure cache frame retains time dimension.
-                write_size = [size(processed_frame) 1];
-                processed_frame = reshape(processed_frame, write_size);
-                
-                % Write cache frame to cache file.
-                h5write(temp_path, '/data', processed_frame, [1 1 1 1 t], write_size);
 
                 Program.Handlers.dialogue.resolve();
             end
 
-            if exist(processed_path, 'file')==2
-                delete(processed_path);
-            end
-
             movefile(temp_path, processed_path);
             app.video_info.nt = nt;
+            app.flags = struct();
+            Program.GUIHandling.set_thresholds(app, 255);
             Program.Routines.Videos.reload(processed_path);
+            applied = true;
+        end
+
+        function remove_video_cache(path)
+            if isfile(path), delete(path); end
+        end
+
+        function source_path = video_source_path(app)
+            source_path = '';
+            try
+                if isstruct(app.video_info) && isfield(app.video_info, 'file') && ...
+                        strlength(string(app.video_info.file)) > 0
+                    source_path = char(string(app.video_info.file));
+                    return
+                end
+            catch
+            end
+
+            try
+                source_path = char(string(app.video_path));
+            catch
+                source_path = '';
+            end
+        end
+
+        function reverse_z = video_actions_reverse_z(actions)
+            actions = cellstr(lower(string(actions)));
+            reverse_count = sum(strcmp(actions, 'mirrorz'));
+            reverse_z = mod(reverse_count, 2) == 1;
+        end
+
+        function slice = read_video_slice(app, t, z)
+            t = min(max(round(double(t)), 1), app.video_info.nt);
+            z = min(max(round(double(z)), 1), app.video_info.nz);
+            video_file = Methods.ChunkyMethods.video_source_path(app);
+            video_file_lower = lower(video_file);
+
+            if endsWith(video_file_lower, '.h5')
+                slice = Program.Helpers.read_h5_video_slice(app.video_info, t, z);
+                slice = reshape(slice, app.video_info.ny, app.video_info.nx, 1, app.video_info.nc);
+                return
+            end
+
+            if endsWith(video_file_lower, '.nd2') || ...
+                    endsWith(video_file_lower, '.tif') || ...
+                    endsWith(video_file_lower, '.tiff')
+                file = app.getVideoBioformatsReader();
+                first_plane = app.readVideoBioformatsPlane(file, z, 1, t);
+                slice = zeros(size(first_plane, 1), size(first_plane, 2), 1, ...
+                    app.video_info.nc, 'like', first_plane);
+                slice(:, :, 1, 1) = first_plane;
+                for c = 2:app.video_info.nc
+                    slice(:, :, 1, c) = app.readVideoBioformatsPlane(file, z, c, t);
+                end
+                return
+            end
+
+            frame = app.retrieve_frame(t);
+            slice = frame(:, :, z, :);
+            slice = Methods.ChunkyMethods.ensure_4d(slice);
+        end
+
+        function vol = ensure_4d(vol)
+            dims = size(vol);
+            while numel(dims) > 4 && dims(end) == 1
+                vol = reshape(vol, dims(1:end-1));
+                dims = size(vol);
+            end
+            if numel(dims) < 4
+                dims(end+1:4) = 1;
+                vol = reshape(vol, dims);
+            end
         end
 
         function spectral_unmix(app, channel)
@@ -324,6 +437,7 @@ classdef ChunkyMethods
                     cache.bg_px = target.pixels;
                     cache.bg_val = measured_vector;
                     Methods.ChunkyMethods.update_spectral_fields(app, 'background', measured_vector);
+                    app.flags.debleed = 1;
                 otherwise
                     role_idx = Methods.ChunkyMethods.spectral_role_index(channel, role_names);
                     if isempty(role_idx)
@@ -367,7 +481,8 @@ classdef ChunkyMethods
             %#ok<INUSD>
             cache = Methods.ChunkyMethods.ensure_spectral_cache(app);
             coefficients = cache.coefficients;
-            if isempty(coefficients) || ~any(isfinite(coefficients), 'all')
+            if (isempty(coefficients) || ~any(isfinite(coefficients), 'all')) && ...
+                    ~all(isfinite(cache.background_vector))
                 output = vol;
                 return
             end
@@ -493,9 +608,7 @@ classdef ChunkyMethods
 
         function rgb_apply_idx = spectral_apply_indices(vol, rgb_source_idx)
             n_channels = size(vol, 4);
-            if n_channels == 3
-                rgb_apply_idx = 1:3;
-            elseif numel(rgb_source_idx) == 3 && all(rgb_source_idx >= 1) && all(rgb_source_idx <= n_channels)
+            if numel(rgb_source_idx) == 3 && all(rgb_source_idx >= 1) && all(rgb_source_idx <= n_channels)
                 rgb_apply_idx = rgb_source_idx;
             else
                 rgb_apply_idx = [];
@@ -529,7 +642,11 @@ classdef ChunkyMethods
             end
 
             for i = 1:3
-                filtered_vol(:, :, :, i) = imgaussfilt3(filtered_vol(:, :, :, i), sigma_gauss);
+                if size(vol,3)==1
+                    filtered_vol(:, :, :, i) = imgaussfilt(filtered_vol(:, :, :, i), sigma_gauss);
+                else
+                    filtered_vol(:, :, :, i) = imgaussfilt3(filtered_vol(:, :, :, i), sigma_gauss);
+                end
             end
         end
 
@@ -550,27 +667,15 @@ classdef ChunkyMethods
         end
 
         function [normalized_vol, channel_maxima] = spectral_normalized_rgb_volume(vol, rgb_source_idx)
+            % Calibration and application use the same units on every slice.
+            normalization = 1;
+            if isinteger(vol), normalization = double(intmax(class(vol))); end
+            channel_maxima = repmat(normalization, 1, 3);
             normalized_vol = zeros([size(vol, 1), size(vol, 2), size(vol, 3), 3], 'double');
-            channel_maxima = ones(1, 3);
-
             for i = 1:3
                 channel = double(vol(:, :, :, rgb_source_idx(i)));
-                finite_mask = isfinite(channel);
-                if ~any(finite_mask, 'all')
-                    continue
-                end
-
-                channel(~finite_mask) = 0;
-                min_val = min(channel(finite_mask), [], 'all');
-                if min_val < 0
-                    channel = channel - min_val;
-                end
-
-                max_val = max(channel, [], 'all');
-                channel_maxima(i) = max(max_val, 1);
-                if max_val > 0
-                    normalized_vol(:, :, :, i) = channel / max_val;
-                end
+                channel(~isfinite(channel)) = 0;
+                normalized_vol(:, :, :, i) = max(channel, 0) / normalization;
             end
         end
 
@@ -582,21 +687,28 @@ classdef ChunkyMethods
                 case 'Colormap'
                     context = Program.Helpers.processing_colormap_context(app);
                     dims = context.dims;
-                    if isempty(context.volume)
+                    if numel(dims) < 4 || any(dims(1:4) <= 0)
                         vol = zeros(dims(1), dims(2), dims(3), 1, 'uint8');
                         return
                     end
                     n_channels = dims(4);
                     max_idx = min(max_idx, n_channels);
-                    vol = context.volume(:, :, :, 1:max_idx);
+                    vol = Program.Helpers.read_processing_colormap(app, ...
+                        'channels', 1:max_idx, ...
+                        'z', app.proc_zSlider.Value, ...
+                        'mip', false);
 
                 case 'Video'
-                    frame = app.retrieve_frame(app.proc_tSlider.Value);
-                    if ndims(frame) == 3
-                        frame = reshape(frame, size(frame, 1), size(frame, 2), size(frame, 3), 1);
-                    end
-                    max_idx = min(max_idx, size(frame, 4));
-                    vol = frame(:, :, :, 1:max_idx);
+                    views = app.retrieveVideoRenderViews( ...
+                        app.proc_tSlider.Value, ...
+                        app.proc_zSlider.Value, ...
+                        min(max(round(app.proc_ySlider.Value), 1), app.video_info.ny), ...
+                        min(max(round(app.proc_xSlider.Value), 1), app.video_info.nx), ...
+                        false);
+                    frame = views.xy;
+                    max_idx = min(max_idx, size(frame, 3));
+                    vol = reshape(frame(:, :, 1:max_idx), ...
+                        size(frame,1), size(frame,2), 1, max_idx);
 
                 otherwise
                     vol = Program.GUIHandling.get_active_volume(app, 'request', 'array').array;
@@ -804,10 +916,6 @@ classdef ChunkyMethods
 
         function output = apply_channel_windows(app, volume)
             output = volume;
-            if ndims(output) < 4
-                return
-            end
-
             window_settings = Methods.ChunkyMethods.proc_window_settings(app, size(output, 4));
             if isempty(window_settings)
                 return
@@ -817,8 +925,28 @@ classdef ChunkyMethods
                 source_idx = window_settings(n).source_idx;
                 output(:, :, :, source_idx) = Methods.ChunkyMethods.apply_channel_window( ...
                     output(:, :, :, source_idx), ...
-                    window_settings(n).low_high_in);
+                    window_settings(n).low_high_in, ...
+                    Program.Helpers.processing_intensity_range(app));
             end
+        end
+
+        function percentiles = proc_normalize_percentiles(app)
+            percentiles = Methods.Preprocess.normalize_percentile_defaults();
+            try
+                if isempty(app) || ~isvalid(app) || ~isprop(app, 'CELL_ID') || isempty(app.CELL_ID)
+                    return
+                end
+
+                if isappdata(app.CELL_ID, 'proc_normalize_background_percentile')
+                    percentiles(1) = double(getappdata(app.CELL_ID, 'proc_normalize_background_percentile'));
+                end
+                if isappdata(app.CELL_ID, 'proc_normalize_max_percentile')
+                    percentiles(2) = double(getappdata(app.CELL_ID, 'proc_normalize_max_percentile'));
+                end
+            catch
+            end
+
+            percentiles = Methods.Preprocess.validate_normalize_percentiles(percentiles(1), percentiles(2));
         end
 
         function window_settings = proc_window_settings(app, n_channels)
@@ -852,10 +980,17 @@ classdef ChunkyMethods
             window_settings = window_settings(assigned);
         end
 
-        function output = apply_channel_window(channel, low_high_in)
+        function output = apply_channel_window(channel, low_high_in, range)
             low_high_in = Methods.ChunkyMethods.normalize_window_range(low_high_in);
             if all(abs(low_high_in - [0 1]) <= (0.5 / 255))
                 output = channel;
+                return
+            end
+
+            if nargin > 2 && numel(range)==2
+                normalized = min(max((double(channel)-range(1))/diff(range),0),1);
+                adjusted = imadjustn(normalized,low_high_in,[0 1],1);
+                output = cast(adjusted*diff(range)+range(1),class(channel));
                 return
             end
 

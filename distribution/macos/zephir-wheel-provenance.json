@@ -1,0 +1,6 @@
+{
+  "upstream_url": "https://files.pythonhosted.org/packages/0b/17/35f5b3d111119aec984c3be7b567c5b1b2e1c229571ed5c7b940ef35a0ee/zephir-1.0.4-py3-none-any.whl",
+  "upstream_sha256": "1a46cebdecca53a8aa26f978cfd4c507834fca34beed2dc248bb0b94ebf40740",
+  "packaged_sha256": "3e374020e3d39271db66a41ce45bca8bf6c3c0e5b7def1cf3440ed5113288f71",
+  "change": "Metadata-only patch: fix malformed Requires-Dist lines, remove obsolete dataclasses backport for Python 3.11, and mark Flask/gevent as optional web extra. Rebuilt RECORD hashes. Source, bundled models and license unchanged. The MATLAB integration does not run the web annotator."
+}

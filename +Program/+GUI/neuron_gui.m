@@ -41,10 +41,11 @@ classdef neuron_gui
             app = Program.ProgramInfo.app;
 
             % If no id_file was was passed...
-            if nargin ~= 2
+            if nargin < 2 || isempty(id_file)
                 % Set id_file equal to the default id file.
                 id_file = app.id_file;
             end
+            app.id_file = id_file;
 
             % Check whether an ID file has been defined.
             have_known_id_file = ~isempty(id_file);
@@ -52,17 +53,13 @@ classdef neuron_gui
             % If if has...
             if have_known_id_file
                 % Check whether this ID file actually exists.
-                if ~exist(app.id_file, 'file')
+                if ~exist(id_file, 'file')
                     % If it doesn't, create it.
                     obj.create_id_file();
                 end
 
                 % If it does, save our neuron identities to that file.
-                version = Program.ProgramInfo.version;
-                mp_params = app.mp_params;
-                mp_params.k = length(obj.neurons);
-                neurons = obj.neurons;
-                save(app.id_file, 'version', 'neurons', 'mp_params');
+                Program.GUI.ManualIDService.save(app);
             end
         end
 
@@ -96,11 +93,11 @@ classdef neuron_gui
                 % neuron currently being selected.
                 app.AutoIDDropDown.Items = {''};
                 app.AutoIDDropDown.Value = '';
-                app.IDEditField.Value = '';
+                Program.GUI.ManualIDInput.setValue(app, '');
 
                 % Disable those same gui components.
                 app.AutoIDDropDown.Enable = 'off';
-                app.IDEditField.Enable = 'off';
+                Program.GUI.ManualIDInput.setEnabled(app, 'off');
                 app.AutoIDButton.Enable = 'off';
                 app.UserIDButton.Enable = 'off';
 
@@ -159,4 +156,3 @@ classdef neuron_gui
         end
     end
 end
-

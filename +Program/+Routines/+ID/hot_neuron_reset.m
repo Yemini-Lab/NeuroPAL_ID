@@ -51,8 +51,6 @@ function hot_neuron_reset()
         uitreenode(ganglia,'Text','Dorso-Rectal');
         uitreenode(ganglia,'Text','Lumbar (L)');
         uitreenode(ganglia,'Text','Lumbar (R)');
-    else
-        return
     end
 
 
@@ -63,11 +61,7 @@ function hot_neuron_reset()
     neurons = {};
     for i = 1:length(selectedNodes)
         node = selectedNodes(i);
-        if isempty(node.Children) % Child node on the tree.
-            neurons = union(neurons, GetChildNodeNeurons(app, node));
-        else % Parent node on the tree.
-            neurons = union(neurons, GetParentNodeNeurons(app, node));
-        end
+        neurons = union(neurons, app.ganglionNeurons(node));
     end
     neurons = sort(neurons);
 
@@ -84,12 +78,10 @@ function hot_neuron_reset()
     else
         % Show the neuron counts.
         user_id_neurons = app.image_neurons.user_id_neurons();
-        app.UserNeuronIDsListBoxLabel.Text = sprintf('User Neuron IDs = %d/%d', ...
-            length(user_id_neurons), app.image_neurons.num_neurons());
+        app.UserNeuronIDsListBoxLabel.Text = sprintf('Reviewed %d/%d · Resolved %d', ...
+            app.image_neurons.num_reviewed_neurons(), app.image_neurons.num_neurons(), length(user_id_neurons));
 
-        % Remove emphasized neurons. They're not really ID'd.
-        is_emphasized = vertcat(user_id_neurons.is_emphasized);
-        user_id_neurons = user_id_neurons(~is_emphasized);
+        % Emphasis changes presentation, never canonical identity occupancy.
 
         % Separate the neurons into those with & without user IDs.
         user_id_names = vertcat({user_id_neurons.annotation});
@@ -159,4 +151,3 @@ function hot_neuron_reset()
         app.UnIDdNeuronsListBox.Items = unid_neurons;
     end
 end
-

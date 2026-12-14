@@ -29,49 +29,62 @@ classdef NeuroPALImage
     
     %% Public methods.
     methods (Static)
-        function [data, info, prefs, worm, mp, neurons, np_file, id_file] = open(file)
+        function [data, info, prefs, worm, mp, neurons, np_file, id_file] = open(file, parent_token)
             %OPEN Open an image in NeuroPAL format.
-            %
-            % Input:
-            %   file = the NeuroPAL format filename
-            %
-            % Output:
-            %   data = the image data
-            %   info = the image information
-            %   prefs = the user preferences
-            %   worm = the worm information
-            %   mp = matching pursuit (neuron detection) parameters
-            %   neurons = the neurons in the image
-            %	np_file = the NeuroPAL image file
-            %	id_file = the NeuroPAL ID file
+            if nargin < 2, parent_token = ''; end
+            np_file = DataHandling.NeuroPALImage.prepare(file, parent_token);
+            [data, info, prefs, worm, mp, neurons, id_file] = ...
+                DataHandling.NeuroPALImage.loadNP(np_file);
+            Program.Validation.fill_channels(data);
+        end
 
+        function np_file = prepare(file, parent_token)
+            %PREPARE Resolve a NeuroPAL MAT path without reopening converted pixels.
+            if nargin < 2, parent_token = ''; end
+            file = char(file);
             % Initialize the packages.
             import DataHandling.*;
 
             % Is the user accidentally trying to open the ID file?
-            id_file_ext = '_ID.mat';
-            if endsWith(file, id_file_ext)
-                file = strrep(file, id_file_ext, '.mat');
+            [file_dir, file_stem, file_ext] = fileparts(file);
+            if strcmpi(file_ext, '.mat') && endsWith(file_stem, '_ID')
+                file_stem = extractBefore(string(file_stem), strlength(string(file_stem)) - 2);
+                file = fullfile(file_dir, [char(file_stem), '.mat']);
             end
             
             % Get the file extension.
-            [~, ~, ext] = fileparts(file);
+            [file_dir, file_stem, ext] = fileparts(file);
             if isempty(ext)
                 error('Unknown image format: "%s"', file);
             end
             ext = lower(ext);
-            
+
             % Determine the NeuroPAL filename.
-            np_file = strrep(file, ext, '.mat');
-            
+            if strcmpi(ext, '.mat')
+                np_file = file;
+            else
+                np_file = fullfile(file_dir, [file_stem, '.mat']);
+            end
+
+            if strcmp(ext, '.nd2')
+                nt = DataHandling.Helpers.nd2.get_timepoints(file);
+                if nt > 1
+                    error('DataHandling:NeuroPALImage:ND2VideoInImageLoader', ...
+                        ['This ND2 contains %d timepoints and is a video. ' ...
+                         'Open it from the Video Tracking loader instead of the NeuroPAL image loader.'], nt);
+                end
+            end
+
             % Is the file already in NeuroPAL format?
             if ~exist(np_file,'file')
                 Program.Handlers.dialogue.add_task(sprintf('Converting %s file to NeuroPAL_ID file...', ext));
+                conversion_cleanup = onCleanup(@() Program.Handlers.dialogue.resolve());
                 switch lower(ext)
                     case '.mat' % NeuroPAL format
-                        error('File not found: "%s"', file);
+                        error('DataHandling:NeuroPALImage:MissingFile', ...
+                            'File not found: "%s"', file);
                     case '.czi' % Zeiss format
-                        NeuroPALImage.convertCZI(file);
+                        NeuroPALImage.convertCZI(file, parent_token);
                     case '.nd2' % Nikon format
                         DataHandling.Helpers.nd2.to_npal(file);
                         % NeuroPALImage.convertND2(file);
@@ -88,19 +101,15 @@ classdef NeuroPALImage
                     otherwise % Unknown format
                         error('Unknown image format: "%s"', file);
                 end
-                Program.Handlers.dialogue.resolve();
+                clear conversion_cleanup
             end
             
             % Did we manage to convert the file?
             if ~exist(np_file,'file')
-                error('Cannot read/convert: "%"', np_file);
+                error('DataHandling:NeuroPALImage:ConversionMissing', ...
+                    'Cannot read or convert: "%s"', np_file);
             end
             
-            % Load the file.
-            [data, info, prefs, worm, mp, neurons, id_file] = ...
-                NeuroPALImage.loadNP(np_file);
-
-            Program.Validation.fill_channels(data);
         end
 
     end
@@ -140,7 +149,7 @@ classdef NeuroPALImage
             Program.Handlers.dialogue.step('Loading NeuroPAL_ID file...');
             
             % Open the image file.
-            np_data = load(image_file);
+            np_data = DataHandling.Helpers.npal_mat.load_fields(image_file, true);
             if ~isfield(np_data, 'data') || ...
                     ~isfield(np_data, 'info') || ...
                     ~isfield(np_data, 'prefs')
@@ -156,27 +165,8 @@ classdef NeuroPALImage
                 worm = np_data.worm;
             end
             
-            % Get the image file version.
-            version = 0;
-            if isfield(np_data, 'version')
-                version = np_data.version;
-            end
-            
-            % Check the image file version.
-            if version < 1
-                
-                % Correct the worm info.
-                worm.body = prefs.body_part;
-                worm.age = 'Adult';
-                worm.sex = 'XX';
-                worm.strain = '';
-                worm.notes = '';
-                prefs = rmfield(prefs, 'body_part');
-                
-                % Update the file version.
-                version = ProgramInfo.version;
-                save(image_file, 'version', 'prefs', 'worm', '-append', '-v7.3');
-            end
+            % Read legacy headers in memory; opening an image must not rewrite it.
+            [info,prefs,worm]=DataHandling.Helpers.npal_metadata.normalize(info,prefs,worm,size(data));
 
             % Sanitize prefs to avoid invalid channel indices in the GUI.
             if ~isfield(prefs, 'RGBW') || isempty(prefs.RGBW)
@@ -201,12 +191,7 @@ classdef NeuroPALImage
                 end
                 prefs.RGBW = round(prefs.RGBW(1:4));
                 invalid_rgbw = isnan(prefs.RGBW) | prefs.RGBW < 1 | prefs.RGBW > nc;
-                if all(invalid_rgbw)
-                    prefs.RGBW = nan(1, 4);
-                    prefs.RGBW(1:min(4, nc)) = 1:min(4, nc);
-                else
-                    prefs.RGBW(invalid_rgbw) = 1;
-                end
+                prefs.RGBW(invalid_rgbw) = nan;
 
                 % DIC: keep only a valid scalar index, otherwise NaN.
                 if isempty(prefs.DIC)
@@ -239,6 +224,30 @@ classdef NeuroPALImage
                         prefs.GFP = valid_gfp(1);
                     end
                 end
+
+                % Fill missing color roles with distinct, unused channels
+                % when possible. Assigning every unknown role to channel 1
+                % makes partially-described CZI/NWB files appear grayscale
+                % and silently duplicates the same data three times.
+                missing_rgbw = find(~isfinite(prefs.RGBW));
+                reserved = prefs.RGBW(isfinite(prefs.RGBW));
+                if isfinite(prefs.DIC)
+                    reserved(end + 1) = prefs.DIC;
+                end
+                if isfinite(prefs.GFP)
+                    reserved(end + 1) = prefs.GFP;
+                end
+                candidates = setdiff(1:nc, unique(reserved), 'stable');
+                fallback = setdiff(1:nc, prefs.RGBW(isfinite(prefs.RGBW)), 'stable');
+                candidates = unique([candidates, fallback, 1:nc], 'stable');
+                for slot = missing_rgbw
+                    if isempty(candidates)
+                        prefs.RGBW(slot) = 1;
+                    else
+                        prefs.RGBW(slot) = candidates(1);
+                        candidates(1) = [];
+                    end
+                end
             end
             
             % Open the ID file or try to load neuron data from associated NWB file.
@@ -253,67 +262,91 @@ classdef NeuroPALImage
             mp.min_eig_thresh = 0.1;
             sp = [];
             neurons = [];
-            id_file = strrep(image_file, '.mat', '_ID.mat');
+            [image_dir, image_stem] = fileparts(image_file);
+            id_file = fullfile(image_dir, [image_stem, '_ID.mat']);
             
             % First, try to load from NWB file if it exists and companion ID file doesn't
-            nwb_file = strrep(image_file, '.mat', '.nwb');
+            nwb_file = fullfile(image_dir, [image_stem, '.nwb']);
             if exist(nwb_file, 'file') && ~exist(id_file, 'file')
-                try
-                    Program.Helpers.debug_log('Attempting to load neuron data from NWB file: %s\n', nwb_file);
-                    nwb_data = nwbRead(nwb_file);
-                    [neurons_from_nwb, mp_from_nwb] = DataHandling.NeuroPALImage.loadNeuronDataFromNWB(nwb_data, worm.body, info.scale);
-                    
-                    if ~isempty(neurons_from_nwb) || ~isempty(mp_from_nwb)
-                        if ~isempty(neurons_from_nwb)
-                            neurons = neurons_from_nwb;
-                        end
-                        if ~isempty(mp_from_nwb)
-                            mp = mp_from_nwb;
-                        end
-                        version = ProgramInfo.version;
-                        Program.Helpers.debug_log('Successfully loaded neuron data from NWB file\n');
-                    end
-                catch ME
-                    warning(ME.identifier, 'Failed to load neuron data from NWB file: %s', ME.message);
+                [neurons, nwb_mp] = DataHandling.Helpers.read_nwb_annotations(nwb_file, info.scale);
+                if ~isempty(nwb_mp), mp = nwb_mp; end
+                if DataHandling.Helpers.nwb.has_neuropal_segmentation(nwb_file)
+                    Program.Helpers.debug_event('NWB', ...
+                        ['NWB segmentation metadata found in "%s", but automatic ' ...
+                         'MatNWB neuron import is skipped during image load.'], ...
+                        nwb_file);
                 end
             end
             
             % If we didn't get data from NWB, try the traditional ID file approach
             if isempty(neurons) && exist(id_file, 'file')
-                
+
                 % Load the neurons file.
-                id_data = load(id_file);
-                
+                try
+                    [id_data, ~, annotation_issues] = Annotations.Store.loadValidated(id_file);
+                catch annotation_failure
+                    sex = '';
+                    if isstruct(worm) && isfield(worm, 'sex'), sex = worm.sex; end
+                    [id_data, annotation_issues] = DataHandling.NeuroPALImage.readOnlyIDProjection( ...
+                        id_file, sex, info.scale, size(data), annotation_failure);
+                end
+
                 % Get the ID file version.
                 if isfield(id_data, 'version')
                     version = id_data.version;
                 end
-                
+
                 % Setup the file contents.
-                mp = id_data.mp_params;
+                if isfield(id_data, 'mp_params') && isstruct(id_data.mp_params)
+                    mp = id_data.mp_params;
+                end
+                if ~isstruct(mp)
+                    mp = struct();
+                end
+                if ~isfield(mp, 'hnsz')
+                    mp.hnsz = round(round(3./info.scale')/2)*2+1;
+                end
+                if size(mp.hnsz,1) > 1
+                    mp.hnsz = mp.hnsz';
+                end
+                if ~isfield(mp, 'k')
+                    mp.k = 0;
+                end
+                if ~isfield(mp, 'exclusion_radius')
+                    mp.exclusion_radius = 1.5;
+                end
+                if ~isfield(mp, 'min_eig_thresh')
+                    mp.min_eig_thresh = 0.1;
+                end
 
                 % Check the ID file version.
                 % Version > 1.
                 if version > 1
-                    neurons = id_data.neurons;
-                    
+                    if isfield(id_data, 'neurons')
+                        neurons = id_data.neurons;
+                    end
+
                 % Version 1.
                 elseif version == 1
-                    
+
                     % Create the neurons.
-                    sp = id_data.sp;
+                    if isfield(id_data, 'sp')
+                        sp = id_data.sp;
+                    end
                     neurons = Neurons.Image(sp, worm.body, 'scale', info.scale);
-                    
+
                     % Update the file version.
                     version = ProgramInfo.version;
                     mp_params = mp;
-                    save(id_file, 'version', 'neurons', 'mp_params', '-v7.3');
+                    % Preserve the original legacy file; migration is saved with the next deliberate edit.
                 
                 % No version.
                 elseif version < 1
-                    
+
                     % Are there any neurons?
-                    sp = id_data.sp;
+                    if isfield(id_data, 'sp')
+                        sp = id_data.sp;
+                    end
                     if ~isempty(sp)
                         
                         % Correct the neuron colors.
@@ -364,12 +397,133 @@ classdef NeuroPALImage
                     
                     % Update the file version.
                     version = ProgramInfo.version;
-                    save(id_file, 'version', 'neurons', 'mp_params', '-v7.3');
+                    % Preserve the original legacy file; migration is saved with the next deliberate edit.
+                end
+            end
+            mp = Program.Helpers.neuron_edit_params(mp, info.scale);
+            % The top-level store is authoritative over the legacy projection.
+            if exist('id_data', 'var') && ~isempty(neurons)
+                if isfield(id_data, 'annotation_store')
+                    Annotations.Store.validate(id_data.annotation_store);
+                    Program.GUI.ManualIDService.apply(neurons, id_data.annotation_store);
+                end
+                if ~isempty(annotation_issues)
+                    blocking = ~ismember({annotation_issues.code}, {'embedded-store-mismatch', 'evidence-unavailable'});
+                    if any(blocking)
+                        neurons.annotation_read_only_reason = strjoin({annotation_issues(blocking).message}, ' ');
+                    end
                 end
             end
         end
 
-        function np_file = convertCZI(czi_file)
+        function [payload, issues] = readOnlyIDProjection(path, sex, scale, dims, failure)
+            % Keep the image inspectable without blessing a damaged ID store.
+            reason = sprintf('The authoritative ID file failed validation (%s): %s. Compatibility labels are unverified and read-only; use ID recovery before editing.', ...
+                failure.identifier, failure.message);
+            image = Neurons.Image([], 'scale', scale);
+            raw = struct();
+            try
+                variables = whos('-file', path, 'neurons');
+                if ~isempty(variables), raw = load(path, 'neurons'); end
+            catch projection_failure
+                reason = sprintf('%s The compatibility projection is also unreadable: %s', reason, projection_failure.message);
+            end
+            if isfield(raw, 'neurons') && isa(raw.neurons, 'Neurons.Image') && isscalar(raw.neurons)
+                dims(end+1:3) = 1;
+                bounds = double(dims(1:3));
+                omitted = 0;
+                for i = 1:numel(raw.neurons.neurons)
+                    previous = raw.neurons.neurons(i);
+                    position = previous.position;
+                    if ~isnumeric(position) || ~isreal(position) || numel(position) ~= 3 || ...
+                            any(~isfinite(position(:))) || any(position(:)' < 1) || any(position(:)' > bounds)
+                        omitted = omitted + 1; continue;
+                    end
+                    neuron = Neurons.Neuron();
+                    neuron.position = reshape(double(position), 1, 3);
+                    for field = {'annotation', 'annotation_id'}
+                        value = previous.(field{1});
+                        if (ischar(value) && (isrow(value) || isempty(value))) || ...
+                                (isstring(value) && isscalar(value) && ~ismissing(value))
+                            neuron.(field{1}) = char(value);
+                        elseif strcmp(field{1}, 'annotation')
+                            neuron.annotation = 'UNREADABLE_LEGACY_LABEL';
+                        end
+                    end
+                    confidence = previous.annotation_confidence;
+                    if isnumeric(confidence) && isreal(confidence) && isscalar(confidence) && isfinite(confidence)
+                        neuron.annotation_confidence = confidence;
+                    end
+                    state = previous.is_annotation_on;
+                    if (isnumeric(state) || islogical(state)) && isreal(state) && isscalar(state) && ...
+                            (isnan(state) || any(state == [0 1]))
+                        neuron.is_annotation_on = state;
+                    end
+                    emphasized = previous.is_emphasized;
+                    if (isnumeric(emphasized) || islogical(emphasized)) && isreal(emphasized) && ...
+                            isscalar(emphasized) && any(emphasized == [0 1])
+                        neuron.is_emphasized = logical(emphasized);
+                    end
+                    for field = {'color', 'color_readout', 'baseline'}
+                        value = previous.(field{1}); replacement = nan(1, 4);
+                        if isnumeric(value) && isreal(value) && isvector(value)
+                            count = min(4, numel(value)); replacement(1:count) = value(1:count);
+                        end
+                        neuron.(field{1}) = replacement;
+                    end
+                    covariance = previous.covariance;
+                    if isnumeric(covariance) && isreal(covariance) && numel(covariance) == 9
+                        neuron.covariance = reshape(covariance, 1, 3, 3);
+                    end
+                    image.neurons(end+1) = neuron;
+                end
+                if omitted > 0
+                    reason = sprintf('%s %d compatibility centers with invalid geometry were omitted from this display only.', reason, omitted);
+                end
+            end
+            % Duplicate/missing legacy owner tokens cannot establish correspondence.
+            ids = {image.neurons.annotation_id};
+            for i = 1:numel(ids)
+                if ~isempty(ids{i}) && sum(strcmp(ids, ids{i})) > 1
+                    image.neurons(i).annotation_id = '';
+                end
+            end
+            context = struct('sex', sex, 'recovery_mode', 'compatibility-only', ...
+                'recovery_id_file', path, 'recovery_error_identifier', failure.identifier, ...
+                'recovery_error', failure.message);
+            for i = 1:numel(image.neurons)
+                parsed = Annotations.Catalog.parse(image.neurons(i).annotation, sex, true);
+                if ~isnan(image.neurons(i).is_annotation_on) && ...
+                        (isempty(parsed.candidates) || ~all(ismember(parsed.candidates, {'AWCL', 'AWCR'})))
+                    image.neurons(i).is_annotation_on = NaN;
+                end
+            end
+            [store, owners] = Annotations.Store.create(image, context);
+            for i = 1:numel(store.records)
+                image.neurons(i).annotation_id = owners{i};
+                record = store.records(i);
+                record.review = 'needs-review';
+                record.issue = strtrim(sprintf('%s Read-only compatibility projection; authoritative identity integrity is unresolved.', record.issue));
+                record.provenance.source = 'read-only-compatibility-projection';
+                store.records(i) = record;
+                store.migration_issues(end+1) = struct('owner_id', record.owner_id, ...
+                    'message', record.issue, 'raw', record.provenance.raw);
+                store.evidence(i).origin = 'read-only-compatibility-snapshot';
+                store.evidence(i).originality = 'Unverified display projection; original model evidence remains in the untouched ID file.';
+                store.evidence(i).values.recovery_reference_file = path;
+                digest = java.security.MessageDigest.getInstance('SHA-256');
+                bytes = unicode2native(jsonencode(store.evidence(i).values, 'ConvertInfAndNaN', false), 'UTF-8');
+                digest.update(typecast(uint8(bytes(:)), 'int8'));
+                store.evidence(i).sha256 = lower(reshape(dec2hex(typecast(digest.digest(), 'uint8'), 2).', 1, []));
+            end
+            Annotations.Store.validate(store);
+            Program.GUI.ManualIDService.apply(image, store);
+            image.annotation_read_only_reason = reason;
+            payload = struct('version', Program.ProgramInfo.version, 'neurons', image, 'annotation_store', store);
+            issues = struct('code', 'authoritative-store-invalid', 'message', reason);
+        end
+
+        function np_file = convertCZI(czi_file, parent_token)
             %CONVERTCZI Convert a CZI file to NeuroPAL format.
             %
             % czi_file = the CZI file to convert
@@ -380,9 +534,9 @@ classdef NeuroPALImage
             import DataHandling.*;
             
             % Open the file.
-            np_file = [];
-            [image_data, ~] = DataHandling.imreadCZI(czi_file);
+            [image_data, ~] = DataHandling.imreadCZI(czi_file, parent_token);
             data = image_data.data;
+            image_data.data = [];
             
             % Fix the image orientation and scale.
             % Note: image dimensions are different than matrix dimensions
@@ -392,8 +546,8 @@ classdef NeuroPALImage
             data_order(1) = 2;
             data_order(2) = 1;
             data = permute(data, data_order);
-            image_data.scale(1) = image_data.scale(2);
-            image_data.scale(2) = image_data.scale(2);
+            % Physical spacing is stored in X, Y, Z order.
+            image_data.scale = double(image_data.scale(:).');
             
             % Setup the NP file data.
             info.file = czi_file;
@@ -453,14 +607,16 @@ classdef NeuroPALImage
             % Initialize the worm info.
             worm.body = 'Head';
             worm.age = 'Adult';
-            worm.sex = 'XX';
+            worm.sex = 'Unknown';
             worm.strain = '';
             worm.notes = '';
                 
             % Save the CZI file to our MAT file format.
-            np_file = strrep(czi_file, 'czi', 'mat');
+            [folder, name] = fileparts(czi_file);
+            np_file = fullfile(folder, [name '.mat']);
             version = ProgramInfo.version;
             save(np_file, 'version', 'data', 'info', 'prefs', 'worm', '-v7.3');
+            clear data image_data
         end
         
         function np_file = convertND2(nd2_file)
@@ -479,137 +635,161 @@ classdef NeuroPALImage
             % nwb_file = the NWB file to convert
             % np_file = the NeuroPAL format file
             
-            % Initialize the packages.
-            import Program.*;
-            import DataHandling.*;
-            
-            % Open the file.
-            np_file = [];
-            image_data = nwbRead(nwb_file);
-            data = image_data.acquisition.get('NeuroPALImageRaw').data.load();
-        
-            data_order = 1:ndims(data);
+            % Prefer direct HDF5/HDMF image conversion. MatNWB parses the
+            % whole file and can fail on unrelated acquisition objects or
+            % broken ExternalLinks before reaching the NeuroPAL image.
+            np_file = DataHandling.NeuroPALImage.convertNWB_H5(nwb_file);
+        end
 
-            if size(data, 4) ~= min(size(data))
-                data_order(1) = 3;
-                data_order(2) = 4;
-                data_order(3) = 2;
-                data_order(4) = 1;
-                %data_order(1) = 2;
-                %data_order(2) = 1;
-                data = permute(data, data_order);
-            end
-            
-            %image_data.scale(1) = image_data.scale(2);
-            %image_data.scale(2) = image_data.scale(2);
-                    
-            % Setup the NP file data.
+        function np_file = convertNWB_H5(nwb_file)
+            %CONVERTNWB_H5 Minimal NeuroPAL image conversion without MatNWB.
+            %
+            % Some valid NWB files trip MatNWB while parsing unrelated
+            % acquisition series metadata. For image loading, we only need
+            % the raw NeuroPAL image volume and a small amount of metadata,
+            % all of which are available directly through HDF5.
+
+            image_info = DataHandling.Helpers.nwb.image_data_info(nwb_file);
+            image_group = image_info.group_path;
+            image_volume_group = image_info.imaging_volume_path;
+
+            layout = DataHandling.Helpers.nwb.image_layout(image_info);
+            nc = layout.output_dims(4);
+
+            info = struct();
             info.file = nwb_file;
-            
-            if strcmp(class(image_data.acquisition.get('NeuroPALImageRaw').imaging_volume), 'types.untyped.SoftLink')
-                imagingVolume = image_data.acquisition.get('NeuroPALImageRaw').imaging_volume.deref(image_data);
-            else
-                imagingVolume = image_data.acquisition.get('NeuroPALImageRaw').imaging_volume;
+            info.scale = DataHandling.Helpers.nwb.h5_read_numeric( ...
+                nwb_file, [image_volume_group '/grid_spacing'], []);
+            if isempty(info.scale)
+                info.scale = DataHandling.Helpers.nwb.h5_read_numeric( ...
+                    nwb_file, [image_group '/imaging_volume/grid_spacing'], [1 1 1]);
             end
+            info.scale = double(info.scale(:).');
+            [info.RGBW, info.DIC, info.GFP] = ...
+                DataHandling.Helpers.nwb.infer_image_channels( ...
+                    nwb_file, image_group, nc, 1:min(4, nc));
+            info.gamma = DataHandling.Helpers.nwb.image_gamma( ...
+                nwb_file, nc, DataHandling.NeuroPALImage.gamma_default);
 
-            grid_spacing_data = imagingVolume.grid_spacing.load();
-            info.scale = grid_spacing_data;
-            info.DIC = nan;
-                    
-            % Determine the color channels.
-            %colors = image_data.colors;
-            %colors = round(colors/max(colors(:)));
-            npalraw = image_data.acquisition.get('NeuroPALImageRaw');
-            rgbw = npalraw.RGBW_channels.load();
-
-            if min(rgbw) <= 0
-                info.RGBW = rgbw+1;
-            else
-                info.RGBW = rgbw;
+            location = DataHandling.NeuroPALImage.h5_read_string( ...
+                nwb_file, [image_volume_group '/location'], '');
+            if isempty(location)
+                location = DataHandling.NeuroPALImage.h5_read_string( ...
+                    nwb_file, [image_group '/imaging_volume/location'], 'Head');
             end
+            worm.body = DataHandling.NeuroPALImage.normalize_body(location);
+            worm.age = DataHandling.NeuroPALImage.normalize_age( ...
+                DataHandling.NeuroPALImage.h5_read_string( ...
+                    nwb_file, '/general/subject/growth_stage', 'Adult'));
+            worm.sex = DataHandling.NeuroPALImage.normalize_sex( ...
+                DataHandling.NeuroPALImage.h5_read_string(nwb_file, '/general/subject/sex', 'Unknown'));
+            worm.strain = DataHandling.NeuroPALImage.h5_read_string( ...
+                nwb_file, '/general/subject/strain', '');
+            worm.notes = DataHandling.NeuroPALImage.h5_read_string( ...
+                nwb_file, '/general/subject/description', '');
 
-            if size(data, 4) < size(info.RGBW(~isnan(info.RGBW)), 1)
-                info.RGBW = info.RGBW(1:size(data, 4));
-            end
-
-            info.GFP = nan;
-
-            if any(ismember(image_data.processing.keys, 'NeuroPAL'))
-                if any(ismember(image_data.processing.get('NeuroPAL').dynamictable.keys, 'NeuroPAL_ID'))
-                    gammas = image_data.processing.get('NeuroPAL').dynamictable.get('NeuroPAL_ID').vectordata.get('gammas').data.load();
-                    info.gamma = gammas';
-                else
-                    info.gamma = NeuroPALImage.gamma_default;
-                end
-            else
-                info.gamma = NeuroPALImage.gamma_default;
-            end
-
-            % Did we find the GFP channel?
-            if isnan(info.GFP) && size(data,4) > 4
-                % Assume the first unused channel is GFP.
-                unused = setdiff(1:size(data,4), info.RGBW);
-                info.GFP = unused(1);
-            end
-
-            % Initialize the worm info.
-            valid_locations = {'Whole Worm', 'Head', 'Midbody', 'Anterior Midbody', 'Central Midbody', 'Posterior Midbody', 'Tail'};
-            nwb_loc = lower(imagingVolume.location);
-            for j = 1:length(valid_locations)
-                list_str = lower(valid_locations{j});
-                if contains(list_str, nwb_loc)
-                    worm.body = valid_locations{j};
-                    break;
-                end
-            end
-
-            valid_ages = {'Adult', 'L4', 'L3', 'L2', 'L1'};
-            if ~any(strcmp(valid_ages, image_data.general_subject.growth_stage))
-                worm.age = 'Adult';
-            else
-                worm.age = image_data.general_subject.growth_stage;
-            end
-
-            valid_sexes = {'XX', 'XO'}; % Isn't Massachusetts supposed to be deep blue?
-            if ~any(strcmp(valid_sexes, image_data.general_subject.sex))
-                male_syns = {'M','Male', 'm', 'male'};
-                if ~any(strcmp(male_syns, image_data.general_subject.sex))
-                    worm.sex = 'XX';
-                else
-                    worm.sex = 'XO';
-                end
-            else
-                worm.sex = image_data.general_subject.sex;
-            end
-
-            worm.strain = image_data.general_subject.strain;
-
-            if strcmp(class(image_data.general_subject.description), 'types.untyped.DataStub')
-                worm.notes = image_data.general_subject.description.load();
-            else
-                worm.notes = image_data.general_subject.description;
-            end
-
-            % Initialize the user preferences.
             prefs.RGBW = info.RGBW;
             prefs.DIC = info.DIC;
             prefs.GFP = info.GFP;
             prefs.gamma = info.gamma;
             prefs.rotate.horizontal = false;
             prefs.rotate.vertical = false;
-            prefs.z_center = ceil(size(data,3) / 2);
+            prefs.z_center = ceil(layout.output_dims(3) / 2);
             prefs.is_Z_LR = true;
             prefs.is_Z_flip = true;
+            try
+                saved_prefs = jsondecode(h5readatt(nwb_file, image_info.data_path, 'neuropal_preferences'));
+                for field = fieldnames(saved_prefs)'
+                    prefs.(field{1}) = saved_prefs.(field{1});
+                end
+                prefs.RGBW = double(prefs.RGBW(:)');
+                prefs.gamma = double(prefs.gamma(:)');
+            catch
+            end
 
-            % Save the NWB file to our MAT file format.
-            np_file = strrep(nwb_file, '.nwb', '.mat');
-            version = ProgramInfo.version;
-            save(np_file, 'version', 'data', 'info', 'prefs', 'worm', '-v7.3');
-            
-            % Try to load neuron data and detection parameters from NWB file
-            [~, ~] = DataHandling.NeuroPALImage.loadNeuronDataFromNWB(image_data, worm.body, info.scale);
-            
-            % Note: Neuron data is now stored directly in NWB file - no companion ID file created
+            [folder, name] = fileparts(nwb_file);
+            np_file = fullfile(folder, [name '.mat']);
+            version = Program.ProgramInfo.version;
+            metadata = struct('version', version, 'info', info, ...
+                'prefs', prefs, 'worm', worm);
+            report = DataHandling.Helpers.nwb.stream_image_to_mat( ...
+                nwb_file, image_info, np_file, metadata);
+            Program.Helpers.debug_event('NWBConversion', ...
+                ['Converted "%s" to "%s" using %d bounded chunks ' ...
+                 '(chunk depth %d, resumed=%d).'], ...
+                nwb_file, np_file, report.chunks_written, ...
+                report.chunk_z, report.resumed);
+        end
+
+        function tf = h5_exists(file, path)
+            tf = false;
+            try
+                h5info(file, path);
+                tf = true;
+            catch
+            end
+        end
+
+        function value = h5_read_string(file, path, default_value)
+            value = char(string(default_value));
+            if ~DataHandling.NeuroPALImage.h5_exists(file, path)
+                return
+            end
+            try
+                raw = h5read(file, path);
+                if iscell(raw)
+                    raw = raw{1};
+                end
+                if isa(raw, 'uint8') || isa(raw, 'int8')
+                    value = char(raw(:).');
+                else
+                    value = char(string(raw));
+                end
+            catch
+                value = char(string(default_value));
+            end
+        end
+
+        function body = normalize_body(location)
+            valid_locations = {'Whole Worm', 'Head', 'Midbody', 'Anterior Midbody', ...
+                'Central Midbody', 'Posterior Midbody', 'Tail'};
+            body = 'Head';
+            location = lower(char(string(location)));
+            for j = 1:numel(valid_locations)
+                if contains(lower(valid_locations{j}), location)
+                    body = valid_locations{j};
+                    return
+                end
+            end
+        end
+
+        function sex = normalize_sex(raw_sex)
+            raw_sex = char(string(raw_sex));
+            if any(strcmp(raw_sex, {'XO', 'O', 'o', 'M', 'm', 'Male', 'male'}))
+                sex = 'XO';
+            elseif any(strcmpi(raw_sex, {'XX', 'F', 'Female', 'Hermaphrodite', 'H'}))
+                sex = 'XX';
+            else
+                sex = 'Unknown';
+            end
+        end
+
+        function age = normalize_age(raw_age)
+            raw_age = upper(strtrim(char(string(raw_age))));
+            switch raw_age
+                case {'ADULT', 'A', 'YA', 'YOUNG ADULT', 'YOUNG_ADULT', 'DAY 1 ADULT'}
+                    age = 'Adult';
+                case {'L4', 'L4 LARVA', 'L4_LARVA'}
+                    age = 'L4';
+                case {'L3', 'L3 LARVA', 'L3_LARVA'}
+                    age = 'L3';
+                case {'L2', 'L2 LARVA', 'L2_LARVA'}
+                    age = 'L2';
+                case {'L1', 'L1 LARVA', 'L1_LARVA'}
+                    age = 'L1';
+                otherwise
+                    age = 'Adult';
+            end
         end
         
         function [neurons, mp_params] = loadNeuronDataFromNWB(nwb_data, body_part, scale)
@@ -877,7 +1057,17 @@ classdef NeuroPALImage
                             % Convert string back to appropriate data type
                             if contains(param_value_str, '[') && contains(param_value_str, ']')
                                 % Vector/matrix parameter
-                                mp_params.(param_name) = str2num(param_value_str);
+                                rows = split(strip(extractBetween( ...
+                                    string(param_value_str), '[', ']')), ';');
+                                numeric_rows = cellfun(@(row) sscanf( ...
+                                    strrep(row, ',', ' '), '%f').', cellstr(rows), ...
+                                    'UniformOutput', false);
+                                row_widths = cellfun(@numel, numeric_rows);
+                                if ~isempty(row_widths) && all(row_widths == row_widths(1))
+                                    mp_params.(param_name) = vertcat(numeric_rows{:});
+                                else
+                                    mp_params.(param_name) = param_value_str;
+                                end
                             else
                                 % Scalar parameter
                                 param_value = str2double(param_value_str);
@@ -910,7 +1100,6 @@ classdef NeuroPALImage
             import DataHandling.*;
             
             % Open the file.
-            np_file = [];
             if strcmp(any_file(end-3:end), '.lif')
                 [image_data, ~] = DataHandling.imreadLif(any_file);
             elseif strcmp(any_file(end-2:end), '.h5')
@@ -928,8 +1117,8 @@ classdef NeuroPALImage
             data_order(1) = 2;
             data_order(2) = 1;
             data = permute(data, data_order);
-            image_data.scale(1) = image_data.scale(2);
-            image_data.scale(2) = image_data.scale(2);
+            % Physical spacing is stored in X, Y, Z order.
+            image_data.scale = double(image_data.scale(:).');
             
             % Setup the NP file data.
             info.file = any_file;
@@ -989,7 +1178,7 @@ classdef NeuroPALImage
             % Initialize the worm info.
             worm.body = 'Head';
             worm.age = 'Adult';
-            worm.sex = 'XX';
+            worm.sex = 'Unknown';
             worm.strain = '';
             worm.notes = '';
             

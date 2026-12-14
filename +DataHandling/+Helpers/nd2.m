@@ -13,7 +13,7 @@ classdef nd2
     methods (Static, Access = public)
 
         function ttl = get_ttl(file)
-            ttl_keys = DataHandling.Helpers.nd2.get_ttl_keys(file);
+            ttl = DataHandling.Helpers.nd2.get_ttl_keys(file);
         end
 
         function ttl = get_ttl_keys(file, target)
@@ -59,41 +59,11 @@ classdef nd2
             end
         end
 
-        function get_ttl_data(file)
-            
-            % 2. Determine number of frames in the series
-            seriesIndex = 0;
-            reader.setSeries(seriesIndex);
-            numFrames = reader.getImageCount();  % total plane count (for a single Z stack, this equals number of T frames)
-            
-            % We can see how many series exist, but often ND2 has just one series
-            seriesCount = reader.getSeriesCount();
-            for s = 0:seriesCount-1
-                fprintf('== Series %d ==\n', s);
-                reader.setSeries(s);
-                nPlanes = reader.getImageCount();  % planes = Z*C*T, not frames alone
-                
-                for p = 0:nPlanes-1
-                    % Print the global metadata keys for debugging
-                    fprintf('-- Plane index %d --\n', p);
-                    
-                    % Attempt to fetch any metadata
-                    % (Bio-Formats often uses separate 'core' or 'plane' metadata structures)
-                    planeMeta = reader.getPlaneMetadata(p);
-                    
-                    if ~isempty(planeMeta)
-                        planeKeys = planeMeta.keySet().iterator();
-                        while planeKeys.hasNext()
-                            key = planeKeys.next();
-                            val = planeMeta.get(key);
-                            fprintf('%s = %s\n', char(key), char(val));
-                        end
-                    else
-                        disp('No plane metadata found for this plane.');
-                    end
-                end
-            end
-
+        function nt = get_timepoints(file)
+            reader = bfGetReader(file);
+            cleanup_reader = onCleanup(@() reader.close());
+            nt = reader.getSizeT;
+            clear cleanup_reader
         end
 
         function [obj, metadata] = open(file)
@@ -133,8 +103,8 @@ classdef nd2
             % nd2_file = the ND2 file to convert
             % np_file = the NeuroPAL format file
 
-            Program.Handlers.dialogue.add_task('Reading Nikon metadata...');
             f = bfGetReader(file);                                              % Get reader object.
+            f_cleanup = onCleanup(@() f.close());
 
             nx = f.getSizeX;                                                    % Get width.
             ny = f.getSizeY;                                                    % Get height.
@@ -142,10 +112,16 @@ classdef nd2
             nc = f.getSizeC;                                                    % Get channel count.
             nt = f.getSizeT;                                                    % Get frame count.
 
+            if nt > 1
+                error('DataHandling:ND2:VideoNotImage', ...
+                    ['This ND2 contains %d timepoints and is a video. ' ...
+                     'Open it from the Video Tracking loader instead of converting it to a NeuroPAL image MAT file.'], nt);
+            end
+
+            Program.Handlers.dialogue.add_task('Reading Nikon metadata...');
+
             bits = f.getMetadataStore.getPixelsSignificantBits(0).getValue();   % Get bit depth.
             bit_depth = sprintf("uint%.f", bits);                               % Convert bit depth to class string.
-
-            data = [];                                                          % Initialize data as proportionate zero array.
 
             info = struct('file', {file});                                      % Initialize info struct.
             info.scale = DataHandling.Helpers.nd2.parse_scale(f);               % Set image scale
@@ -250,17 +226,31 @@ classdef nd2
             worm.notes = '';
             
             % Save the ND2 file to our MAT file format.
-            np_file = strrep(file, 'nd2', 'mat');
+            [output_dir, output_name] = fileparts(file);
+            if isempty(output_dir)
+                output_dir = pwd;
+            end
+            np_file = fullfile(output_dir, [output_name, '.mat']);
+            tmp_np_file = [tempname(output_dir), '.mat'];
+            tmp_cleanup = onCleanup(@() DataHandling.Helpers.nd2.delete_file_if_exists(tmp_np_file));
             version = Program.information.version;
             Program.Handlers.dialogue.resolve();
 
             Program.Handlers.dialogue.add_task('Writing metadata...');
-            save(np_file, 'version', 'data', 'info', 'prefs', 'worm', '-v7.3');
+            output_class = Program.config.defaults{'class'};
+            raw_bytes = prod(double([ny, nx, nz, nc, nt])) * ...
+                DataHandling.Helpers.large_file.bytes_per_element(output_class);
+            DataHandling.Helpers.large_file.assert_sufficient_disk_space( ...
+                tmp_np_file, raw_bytes);
+            save(tmp_np_file, 'version', 'info', 'prefs', 'worm', '-v7.3');
             Program.Handlers.dialogue.resolve();
 
             Program.Handlers.dialogue.add_task('Running Nikon write routine...');
-            DataHandling.Helpers.nd2.write_data(np_file, f);
+            DataHandling.Helpers.nd2.write_data(tmp_np_file, f);
+            DataHandling.Helpers.large_file.promote(tmp_np_file, np_file);
+            clear tmp_cleanup
             Program.Handlers.dialogue.resolve();
+            clear f_cleanup
         end
 
         function dimension_struct = get_dimensions(file)
@@ -274,24 +264,23 @@ classdef nd2
         end
 
         function channel_struct = get_channels(reader)            
+            names = DataHandling.Helpers.nd2.get_channel_names(reader);
             channel_struct = struct( ...
-                'names', {DataHandling.Helpers.nd2.get_channel_names(reader)}, ...
+                'names', {names}, ...
                 'order', {Program.Handlers.channels.parse_order(names)}, ...
                 'has_bools', {Program.Handlers.channels.parse_presence(names)});
         end
 
         function names = get_channel_names(reader)
-            names = {};
-
             if isstring(reader) || ischar(reader)
                 reader = bfGetReader(reader);
+                reader_cleanup = onCleanup(@() reader.close());
             end
 
+            names = strings(1, reader.getSizeC);
             for c = 1:reader.getSizeC
-                names{end+1} = string(reader.getMetadataStore.getChannelName(0, c - 1));
+                names(c) = string(reader.getMetadataStore.getChannelName(0, c - 1));
             end
-
-            names = string(names);
         end
 
 
@@ -300,8 +289,11 @@ classdef nd2
 
             switch fmt
                 case '.nd2'
-                    f_data = bfopen(file);
-                    f_metadata = f_data{cellfun(@(x)isa(x,'java.util.Hashtable'), f_data)};
+                    reader = bfGetReader(file);
+                    reader_cleanup = onCleanup(@() reader.close());
+                    f_metadata = reader.getSeriesMetadata();
+                    javaMethod('merge', 'loci.formats.MetadataTools', ...
+                        reader.getGlobalMetadata(), f_metadata, 'Global ');
                     f_metadata_keys = string(f_metadata.keySet.toArray);
                     f_ch_idx = contains(f_metadata_keys, 'Global Name #');
                     f_ch_str = string({f_metadata_keys{f_ch_idx}});
@@ -337,23 +329,15 @@ classdef nd2
                 labels(is_match) = key;
             end
         
-            sorted_names = strings(0, 1);
-            permute_record = [];
-        
+            ordered_indices = cell(numel(labels_order), 1);
             for j = 1:numel(labels_order)
                 key = labels_order{j};
-
-                idx = find(labels == key);
-
-                sorted_names = [sorted_names; channels(idx)];
-                permute_record = [permute_record; idx];
+                ordered_indices{j} = find(labels == key);
             end
         
             unmatched_idx = find(labels == "");
-            if ~isempty(unmatched_idx)
-                sorted_names = [sorted_names; channels(unmatched_idx)];
-                permute_record = [permute_record; unmatched_idx];
-            end
+            permute_record = vertcat(ordered_indices{:}, unmatched_idx);
+            sorted_names = channels(permute_record);
 
             Program.Handlers.dialogue.resolve();
         end
@@ -368,36 +352,47 @@ classdef nd2
             %   obj - Multidimensional array containing image planes.
 
             if ischar(file) || isstring(file)
-                file = Program.GUIPreferences.instance().image_dir;
+                file = bfGetReader(file);
+                reader_cleanup = onCleanup(@() file.close());
             end
 
-            t = Program.GUIHandling.current_frame; % Retrieve the current time frame from GUI.
+            t = 1;
+            try
+                t = Program.GUIHandling.current_frame; % Retrieve the current time frame from GUI when available.
+            catch
+            end
 
             % Set up input parser to handle variable input arguments
             p = inputParser;
-            addOptional(p, 'x', 1:file.getSizeX);
-            addOptional(p, 'y', 1:file.getSizeY);
-            addOptional(p, 'z', 1:file.getSizeZ);
-            addOptional(p, 'c', 1:file.getSizeC);
-            addOptional(p, 't', t);
+            addParameter(p, 'x', 1:file.getSizeX);
+            addParameter(p, 'y', 1:file.getSizeY);
+            addParameter(p, 'z', 1:file.getSizeZ);
+            addParameter(p, 'c', 1:file.getSizeC);
+            addParameter(p, 't', t);
             parse(p, varargin{:});
         
-            % Determine starting positions for extraction (zero-based)
+            % Determine starting positions for Bio-Formats ROI extraction.
             x0 = min(p.Results.x);
             y0 = min(p.Results.y);
         
             % Calculate the extraction dimensions
-            width = max(p.Results.x);
-            height = max(p.Results.y);
+            width = max(p.Results.x) - x0 + 1;
+            height = max(p.Results.y) - y0 + 1;
         
             % Set the number of planes in each dimension
             numZ = numel(p.Results.z);
             numC = numel(p.Results.c);
             numT = numel(p.Results.t);
         
-            % Preallocate array to hold the extracted image planes
-            obj = zeros(height, width, numZ, numC, numT, ...
-                'like', file.getMetadataStore.getPixelsSignificantBits(0).getValue());
+            firstZ = p.Results.z(1);
+            firstC = p.Results.c(1);
+            firstT = max(p.Results.t(1), 1);
+            firstIndex = file.getIndex(firstZ - 1, firstC - 1, firstT - 1) + 1;
+            firstPlane = bfGetPlane(file, firstIndex, x0, y0, width, height);
+
+            % SignificantBits can be 12 for uint16 camera data, so infer the
+            % MATLAB storage class from an actual plane.
+            obj = zeros(height, width, numZ, numC, numT, 'like', firstPlane);
         
             % Loop through z, c, and t indices to retrieve planes
             for idxZ = 1:numZ
@@ -411,18 +406,31 @@ classdef nd2
                         % Calculate the index for the specific plane in the reader object
                         planeIndex = file.getIndex(z - 1, c - 1, t - 1) + 1;
         
-                        % Retrieve the plane data for the specified index
-                        plane = bfGetPlane(file, planeIndex, x0, y0, width, height);
+                        if idxZ == 1 && idxC == 1 && idxT == 1
+                            plane = firstPlane;
+                        else
+                            % Retrieve the plane data for the specified index
+                            plane = bfGetPlane(file, planeIndex, x0, y0, width, height);
+                        end
         
                         % Store the retrieved plane in the multidimensional array
                         obj(:, :, idxZ, idxC, idxT) = plane;
                     end
                 end
             end
+            if exist('reader_cleanup', 'var')
+                clear reader_cleanup
+            end
         end
     end
 
     methods (Static, Access = private)
+        function delete_file_if_exists(path)
+            if exist(path, 'file')
+                delete(path);
+            end
+        end
+
         function [p, z, c, t] = parse_plane_idx(plane_idx)
             if ~isstring(plane_idx)
                 plane_idx = string(plane_idx);
@@ -444,73 +452,36 @@ classdef nd2
             nc = nd2_reader.getSizeC;
             nt = nd2_reader.getSizeT;
         
-            % Maximum memory to use for a single chunk:
-            if ispc
-                max_arr = memory().MaxPossibleArrayBytes * 0.90;
-            else
-                [~, max_arr] = system('sysctl hw.memsize | awk ''{print $2}''');
-                max_arr = str2double(max_arr) * 0.90;
-            end
-        
             % Determine the data class from config:
             dclass = Program.config.defaults{'class'};
+            bytes_per_el = DataHandling.Helpers.large_file.bytes_per_element(dclass);
+            max_arr = DataHandling.Helpers.large_file.memory_budget_bytes();
 
-            % Pre-allocate the entire output in the MAT-file:
-            np_write.data = zeros(ny, nx, nz, nc, nt, dclass);
-        
-            switch dclass
-                case 'single'
-                    bytes_per_el = 4;
-                case 'double'
-                    bytes_per_el = 8;
-                otherwise
-                    bytes_per_el = str2double(dclass(5:end))/8;
+            % Extend the on-disk array without constructing a full-size
+            % in-memory zeros array.
+            if nt > 1
+                np_write.data(ny, nx, nz, nc, nt) = cast(0, dclass);
+            else
+                np_write.data(ny, nx, nz, nc) = cast(0, dclass);
             end
 
             ttl_bytes = ny * nx * nz * nc * nt * bytes_per_el;
 
-            if ttl_bytes <= max_arr
-                Program.Handlers.dialogue.step('Reading entire Nikon volume...');
-                d_cell = bfopen(char(nd2_reader.getCurrentFile));
-
-                d_cell = d_cell{1};
-                n_planes = length(d_cell);
-                data = zeros(ny, nx, nz, nc, nt, dclass);
-
-                for pidx = 1:n_planes
-                    Program.Handlers.dialogue.set_value(pidx/n_planes);
-                    [~, z, c, t] = DataHandling.Helpers.nd2.parse_plane_idx(d_cell{pidx, 2});
-                    
-                    if nt > 1 
-                        Program.Handlers.dialogue.step(sprintf( ...
-                            'Caching plane %.f/%.f (z = %.f, c = %.f, t = %.f)', ...
-                            pidx, n_planes, z, c, t));
-                        data(:, :, z, c, t) = d_cell{pidx, 1};
-
-                    else
-                        Program.Handlers.dialogue.step(sprintf( ...
-                            'Caching plane %.f/%.f (z = %.f, c = %.f)', ...
-                            pidx, n_planes, z, c));
-                        data(:, :, z, c) = d_cell{pidx, 1};
-                    end
-                end
-
-                Program.Handlers.dialogue.step(sprintf( ...
-                    'Writing %.f planes to file...', n_planes));
-                np_write.data = data;
-                
-            else                
-                if nt > 1
+            if nt > 1
                     % --- For movies (nt > 1), chunk along the time dimension. ---
             
                     % Number of bytes in one full frame: (ny x nx x nz x nc)
                     bytes_per_frame = ttl_bytes / nt;
 
                     % Calculate how many frames to process at once:
-                    chunk_size_t = max(1, floor(max_arr / bytes_per_frame));
+                    chunk_size_t = max(1, floor(max_arr / (bytes_per_frame * 2.5)));
             
                     t_start = 1;
                     while t_start <= nt
+                        if DataHandling.Helpers.large_file.cancel_requested()
+                            error('DataHandling:LargeFile:Cancelled', ...
+                                'ND2 conversion cancelled before the final file was published.');
+                        end
                         t_end = min(t_start + chunk_size_t - 1, nt);
                         Program.Handlers.dialogue.set_value(t_end/nt);
                         Program.Handlers.dialogue.step(sprintf( ...
@@ -531,19 +502,23 @@ classdef nd2
                         t_start = t_end + 1;
                     end
             
-                else
+            else
                     % --- Single time point: chunk along the z dimension. ---
             
                     % Number of bytes in one z-slab: (ny x nx x nc)
                     bytes_per_z_slab = ttl_bytes / nz;
                     % Calculate how many z-planes we can process at once:
-                    chunk_size_z = max(1, floor(max_arr / bytes_per_z_slab));
+                    chunk_size_z = max(1, floor(max_arr / (bytes_per_z_slab * 2.5)));
             
                     z_start = 1;
                     while z_start <= nz
+                        if DataHandling.Helpers.large_file.cancel_requested()
+                            error('DataHandling:LargeFile:Cancelled', ...
+                                'ND2 conversion cancelled before the final file was published.');
+                        end
                         z_end = min(z_start + chunk_size_z - 1, nz);
 
-                        Program.Handlers.dialogue.set_value(z_end/nt);
+                        Program.Handlers.dialogue.set_value(z_end/nz);
                         Program.Handlers.dialogue.step(sprintf( ...
                             'Slices %.f-%.f (out of %.f)', ...
                             z_start, z_end, nz));
@@ -561,7 +536,6 @@ classdef nd2
                         % Move chunk window
                         z_start = z_end + 1;
                     end
-                end
             end
         end
 
@@ -575,12 +549,13 @@ classdef nd2
                 z_scale = DataHandling.Helpers.nd2.get_keys(reader, key_map('z_scale'), 'globals');
 
                 if isempty(xy_scale) || isempty(z_scale)
-                    DataHandling.Helpers.nd2.parse_scale(reader, 'Global ');
+                    scale = DataHandling.Helpers.nd2.parse_scale(reader, 'Global ');
+                    return
                 end
 
             else
                 xy_scale = DataHandling.Helpers.nd2.get_keys(reader, sprintf("%s %s", pfx, key_map('xy_scale')), 'globals');
-                z_scale = DataHandling.Helpers.nd2.get_keys(reader,  sprintf("%s %s", pfx, key_map('xy_scale')), 'globals');
+                z_scale = DataHandling.Helpers.nd2.get_keys(reader,  sprintf("%s %s", pfx, key_map('z_scale')), 'globals');
 
             end
 
@@ -589,9 +564,9 @@ classdef nd2
 
             else
                 scale = [ ...
-                    str2num(xy_scale) ...
-                    str2num(xy_scale) ...
-                    str2num(z_scale)];
+                    str2double(xy_scale) ...
+                    str2double(xy_scale) ...
+                    str2double(z_scale)];
                 
             end
         end
